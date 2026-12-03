@@ -84,7 +84,7 @@ export class DashboardService {
   }
 
   private async getTotalBlocks(): Promise<number> {
-    return await this.prisma.block.count();
+    return await this.prisma.block.count({ where: { active: true } });
   }
 
   private async getUserEngagement() {
@@ -166,8 +166,9 @@ export class DashboardService {
 
   private async getBlockCompletionStats() {
     const blocks = await this.prisma.block.findMany({
+      where: { active: true },
       include: {
-        questions: true,
+        questions: { where: { active: true } },
         questionnaire: {
           select: { title: true },
         },
@@ -178,21 +179,25 @@ export class DashboardService {
       blocks.map(async (block) => {
         const totalQuestions = block.questions.length;
 
-        // Conta quantos usuários completaram este bloco
-        const usersWhoAnswered = await this.prisma.userAnswer.groupBy({
-          by: ['userId'],
+        // Pares usuário/pergunta distintos (respostas duplicadas contam uma vez)
+        const answeredPairs = await this.prisma.userAnswer.groupBy({
+          by: ['userId', 'questionId'],
           where: {
             question: {
               blockId: block.id,
+              active: true,
             },
-          },
-          _count: {
-            userId: true,
           },
         });
 
-        const completedUsers = usersWhoAnswered.filter(
-          (user) => user._count.userId === totalQuestions,
+        // Quantas perguntas distintas cada usuário respondeu neste bloco
+        const answeredByUser = new Map<string, number>();
+        answeredPairs.forEach(({ userId }) => {
+          answeredByUser.set(userId, (answeredByUser.get(userId) || 0) + 1);
+        });
+
+        const completedUsers = Array.from(answeredByUser.values()).filter(
+          (count) => totalQuestions > 0 && count >= totalQuestions,
         ).length;
 
         const totalUsers = await this.prisma.user.count();
@@ -205,7 +210,7 @@ export class DashboardService {
           totalUsers,
           completionRate:
             totalUsers > 0 ? (completedUsers / totalUsers) * 100 : 0,
-          partialResponses: usersWhoAnswered.length - completedUsers,
+          partialResponses: answeredByUser.size - completedUsers,
         };
       }),
     );
@@ -215,8 +220,10 @@ export class DashboardService {
 
   private async getResponsesByBlock() {
     const blocks = await this.prisma.block.findMany({
+      where: { active: true },
       include: {
         questions: {
+          where: { active: true },
           include: {
             answers: true,
           },
@@ -287,6 +294,7 @@ export class DashboardService {
   private async getQuestionTypeDistribution() {
     const questions = await this.prisma.question.groupBy({
       by: ['type'],
+      where: { active: true },
       _count: { type: true },
     });
 
@@ -536,35 +544,42 @@ export class DashboardService {
   async getUserDashboard(id: string) {
     const user = await this.prisma.user.findUnique({
       where: { id },
-      include: {
-        answers: {
-          include: {
-            question: {
-              select: { question: true, blockId: true },
-            },
-          },
-        },
-      },
+      select: { id: true },
     });
 
     if (!user) {
       throw new Error('User not found');
     }
 
-    const totalQuestions = await this.prisma.question.count();
-    const answeredQuestions = user.answers.length;
+    // Considera só perguntas ativas de blocos ativos
+    const activeQuestionFilter = { active: true, block: { active: true } };
+
+    const [totalQuestions, answeredQuestions] = await Promise.all([
+      this.prisma.question.count({ where: activeQuestionFilter }),
+      this.prisma.question.count({
+        where: {
+          ...activeQuestionFilter,
+          answers: { some: { userId: user.id } },
+        },
+      }),
+    ]);
     const completionRate =
       totalQuestions > 0 ? (answeredQuestions / totalQuestions) * 100 : 0;
 
-    // Questionarios que o usuário respondeu quantidade
+    // Questionarios com as perguntas ativas e se o usuário respondeu cada uma
     const questionnaires = await this.prisma.questionnaire.findMany({
       include: {
         blocks: {
+          where: { active: true },
           include: {
             questions: {
-              where: {
+              where: { active: true },
+              select: {
+                id: true,
                 answers: {
-                  some: { userId: user.id },
+                  where: { userId: user.id },
+                  select: { id: true },
+                  take: 1,
                 },
               },
             },
@@ -574,8 +589,10 @@ export class DashboardService {
     });
 
     //quantos questionarios ele respondeu por completo ou seja todas as questoes
-    const completedQuestionnaires = questionnaires.filter((q) =>
-      q.blocks.every((b) => b.questions.length > 0),
+    const completedQuestionnaires = questionnaires.filter(
+      (q) =>
+        q.blocks.length > 0 &&
+        q.blocks.every((b) => b.questions.every((qq) => qq.answers.length > 0)),
     );
 
     return {

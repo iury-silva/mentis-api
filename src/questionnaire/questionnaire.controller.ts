@@ -36,8 +36,8 @@ export class QuestionnaireController {
 
   @Get('/blocks/:id')
   @HttpCode(HttpStatus.OK)
-  getQuestionsByBlock(@Param('id') blockId: string) {
-    return this.questionnaireService.getQuestionsByBlock(blockId);
+  getQuestionsByBlock(@Param('id') blockId: string, @Req() req: AuthRequest) {
+    return this.questionnaireService.getQuestionsByBlock(blockId, req.user?.id);
   }
 
   @Get('/blocks/:id/access')

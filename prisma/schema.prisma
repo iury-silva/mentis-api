@@ -65,6 +65,7 @@ model Block {
   title           String
   description     String?
   bonus           String? // ex: "documentário", "ebook", "curso"
+  active          Boolean       @default(true) // false = bloco escondido (respostas antigas são mantidas)
   questions       Question[]
 
   @@map("block")
@@ -79,6 +80,7 @@ model Question {
   type     String // "multiple_choice" | "text" | etc
   question String
   options  Json? // opções se múltipla escolha
+  active   Boolean      @default(true) // false = pergunta removida do questionário (respostas antigas são mantidas)
   answers  UserAnswer[]
 
   @@map("question")

@@ -17,6 +17,7 @@ export class QuestionnaireService {
     const questionnaires = await this.prisma.questionnaire.findMany({
       include: {
         blocks: {
+          where: { active: true },
           orderBy: { order: 'asc' },
           select: {
             id: true,
@@ -83,20 +84,13 @@ export class QuestionnaireService {
   ) {
     const blocksWithStatus = await Promise.all(
       blocks.map(async (block) => {
-        // conta todas as perguntas do bloco
-        const totalQuestions = await this.prisma.question.count({
-          where: { blockId: block.id },
-        });
-
-        // conta quantas respostas o usuário já deu nesse bloco
-        const answeredQuestions = await this.prisma.userAnswer.count({
-          where: { question: { blockId: block.id }, userId },
-        });
+        const { totalQuestions, answeredQuestions } =
+          await this.getBlockProgress(block.id, userId);
 
         return {
           ...block,
           isCompleted:
-            totalQuestions > 0 && answeredQuestions === totalQuestions,
+            totalQuestions > 0 && answeredQuestions >= totalQuestions,
         };
       }),
     );
@@ -104,10 +98,32 @@ export class QuestionnaireService {
     return blocksWithStatus;
   }
 
-  // endpoint para lazy loading: retorna as perguntas de um bloco
-  async getQuestionsByBlock(blockId: string) {
+  // Progresso do usuário no bloco considerando só perguntas ativas.
+  // Conta perguntas distintas respondidas (respostas duplicadas não inflam o total).
+  private async getBlockProgress(blockId: string, userId: string) {
+    const [totalQuestions, answeredQuestions] = await Promise.all([
+      this.prisma.question.count({
+        where: { blockId, active: true },
+      }),
+      this.prisma.question.count({
+        where: { blockId, active: true, answers: { some: { userId } } },
+      }),
+    ]);
+
+    return { totalQuestions, answeredQuestions };
+  }
+
+  // endpoint para lazy loading: retorna as perguntas ativas de um bloco.
+  // Com userId, omite as que o usuário já respondeu (ex.: perguntas que vieram
+  // de outro bloco já respondido), para ele responder só o que falta.
+  async getQuestionsByBlock(blockId: string, userId?: string) {
     const questions = await this.prisma.question.findMany({
-      where: { blockId },
+      where: {
+        blockId,
+        active: true,
+        block: { active: true },
+        ...(userId ? { answers: { none: { userId } } } : {}),
+      },
       orderBy: { order: 'asc' },
     });
     return questions;
@@ -119,9 +135,11 @@ export class QuestionnaireService {
       where: { id },
       include: {
         blocks: {
+          where: { active: true },
           orderBy: { order: 'asc' },
           include: {
             questions: {
+              where: { active: true },
               orderBy: { question: 'asc' },
             },
           },
@@ -161,15 +179,44 @@ export class QuestionnaireService {
         throw new NotFoundException('User not found');
       }
 
-      for (const response of responses) {
-        await this.prisma.userAnswer.create({
-          data: {
-            userId,
-            questionId: response.questionId,
-            answer: { value: response.value },
-          },
-        });
-      }
+      // Ignora respostas para perguntas removidas do questionário
+      const activeQuestions = await this.prisma.question.findMany({
+        where: {
+          id: { in: responses.map((r) => r.questionId) },
+          active: true,
+        },
+        select: { id: true },
+      });
+      const activeIds = new Set(activeQuestions.map((q) => q.id));
+      const validResponses = responses.filter((r) =>
+        activeIds.has(r.questionId),
+      );
+
+      // Atualiza se o usuário já respondeu a pergunta; senão cria.
+      // Evita respostas duplicadas para a mesma pergunta.
+      await this.prisma.$transaction(async (tx) => {
+        for (const response of validResponses) {
+          const existing = await tx.userAnswer.findFirst({
+            where: { userId, questionId: response.questionId },
+            select: { id: true },
+          });
+
+          if (existing) {
+            await tx.userAnswer.update({
+              where: { id: existing.id },
+              data: { answer: { value: response.value } },
+            });
+          } else {
+            await tx.userAnswer.create({
+              data: {
+                userId,
+                questionId: response.questionId,
+                answer: { value: response.value },
+              },
+            });
+          }
+        }
+      });
 
       // const block = await this.prisma.block.findUnique({
       //   where: { id: blockId },
@@ -197,7 +244,7 @@ export class QuestionnaireService {
 
       return {
         message: 'Respostas salvas com sucesso',
-        responsesSaved: responses.length,
+        responsesSaved: validResponses.length,
       };
     } catch (error) {
       // Log do erro para depuração
@@ -213,7 +260,7 @@ export class QuestionnaireService {
     });
 
     const userAnswers = await this.prisma.userAnswer.findMany({
-      where: { userId, question: { blockId } },
+      where: { userId, question: { blockId, active: true } },
       include: {
         question: {
           select: {
@@ -238,6 +285,7 @@ export class QuestionnaireService {
       select: {
         id: true,
         title: true,
+        active: true,
         questionnaire: {
           select: {
             id: true,
@@ -247,28 +295,18 @@ export class QuestionnaireService {
       },
     });
 
-    if (!block) {
+    if (!block || !block.active) {
       throw new NotFoundException('Block not found');
     }
 
-    // Conta o total de questões no bloco
-    const totalQuestions = await this.prisma.question.count({
-      where: { blockId: blockId },
-    });
+    const { totalQuestions, answeredQuestions } = await this.getBlockProgress(
+      blockId,
+      userId,
+    );
 
-    // Conta quantas questões o usuário já respondeu neste bloco
-    const answeredQuestions = await this.prisma.userAnswer.count({
-      where: {
-        userId: userId,
-        question: {
-          blockId: blockId,
-        },
-      },
-    });
-
-    // Usuário já respondeu se o número de respostas é igual ao total de questões
+    // Usuário já respondeu se respondeu todas as perguntas ativas do bloco
     const hasAnswered =
-      answeredQuestions === totalQuestions && totalQuestions > 0;
+      answeredQuestions >= totalQuestions && totalQuestions > 0;
 
     // Pode responder se tem acesso e ainda não respondeu
     const canAnswer = !hasAnswered;
